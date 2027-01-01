@@ -255,27 +255,33 @@ void App::paintQrGenerated(HDC dc) {
 void App::saveQrImage() {
     if (!qrPage() || !qrGenerateMode_ || qrGenerating_ || !qrCode_.size) return;
     // 系统对话框运行自己的消息循环，保存快照避免期间到达的异步结果改变内容。
-    auto code = qrCode_; auto name = qrFileName(qrText_);
+    auto code = qrCode_;
     try {
-        Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
-        if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
-            throw std::runtime_error("无法打开保存对话框。");
-        COMDLG_FILTERSPEC type{L"PNG 图片 (*.png)", L"*.png"};
-        FILEOPENDIALOGOPTIONS options{};
-        if (FAILED(dialog->GetOptions(&options)) || FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR | FOS_STRICTFILETYPES)) ||
-            FAILED(dialog->SetFileTypes(1, &type)) || FAILED(dialog->SetDefaultExtension(L"png")) || FAILED(dialog->SetFileName(name.c_str())))
-            throw std::runtime_error("无法设置图片保存位置。");
-        dialog->SetTitle(L"保存二维码");
-        auto result = dialog->Show(window_);
-        if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) { SetFocus(qrFocus()); return; }
-        if (FAILED(result)) throw std::runtime_error("无法选择保存位置。");
-        Microsoft::WRL::ComPtr<IShellItem> item;
-        if (FAILED(dialog->GetResult(&item))) throw std::runtime_error("无法读取保存位置。");
-        PWSTR path{};
-        if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) throw std::runtime_error("请选择本地文件夹。");
-        struct Free { PWSTR value; ~Free() { CoTaskMemFree(value); } } free{path};
-        saveQrCode(code, path); notice(L"二维码已保存");
+        auto path = choosePngPath(qrFileName(qrText_), L"保存二维码");
+        if (!path.empty()) { saveQrCode(code, path); notice(L"二维码已保存"); }
     } catch (const std::exception& e) { error(errorText(e)); }
     SetFocus(qrFocus());
+}
+
+// 二维码和历史原图共用系统 PNG 保存窗口，取消时不写入任何文件。
+std::filesystem::path App::choosePngPath(const std::wstring& name, const wchar_t* title) {
+    Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
+        throw std::runtime_error("无法打开保存对话框。");
+    COMDLG_FILTERSPEC type{L"PNG 图片 (*.png)", L"*.png"};
+    FILEOPENDIALOGOPTIONS options{};
+    if (FAILED(dialog->GetOptions(&options)) || FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR | FOS_STRICTFILETYPES)) ||
+        FAILED(dialog->SetFileTypes(1, &type)) || FAILED(dialog->SetDefaultExtension(L"png")) || FAILED(dialog->SetFileName(name.c_str())))
+        throw std::runtime_error("无法设置图片保存位置。");
+    dialog->SetTitle(title);
+    auto result = dialog->Show(window_);
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
+    if (FAILED(result)) throw std::runtime_error("无法选择保存位置。");
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    if (FAILED(dialog->GetResult(&item))) throw std::runtime_error("无法读取保存位置。");
+    PWSTR path{};
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) throw std::runtime_error("请选择本地文件夹。");
+    struct Free { PWSTR value; ~Free() { CoTaskMemFree(value); } } free{path};
+    return path;
 }
 }

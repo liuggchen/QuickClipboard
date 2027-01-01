@@ -1,5 +1,6 @@
 #pragma once
 #include "core.hpp"
+#include "history_text.hpp"
 #include "sqlite3.h"
 #include <functional>
 #include <thread>
@@ -16,9 +17,12 @@ public:
     Database& operator=(const Database&) = delete;
     void exec(const char* sql);
     Settings settings();
+    JoinOptions joinOptions();
+    void saveJoinOptions(const JoinOptions& options);
     void saveSettings(const Settings& settings);
     void setSetting(const std::wstring& key, int value);
-    void capture(const std::wstring& content, const std::wstring& source, const Settings& settings);
+    // 拷贝时间由监听端提供，防止数据库排队时打乱图文顺序。
+    void capture(const std::wstring& content, const std::wstring& source, const Settings& settings, Id copiedMs = 0);
     void prune(const Settings& settings);
     std::vector<Item> history(const std::wstring& query, int offset = 0, int limit = 80);
     std::vector<Item> records(const std::wstring& query, Id group, int offset = 0, int limit = 80);

@@ -82,6 +82,7 @@ Settings Database::settings() {
     Statement q(db_, "SELECT key,value FROM settings");
     while (q.next()) {
         auto key = q.text(0); int value{};
+        if (key == L"joinCustom") continue;
         try { value = std::stoi(q.text(1)); } catch (...) { continue; }
         if (key == L"maxHistory") s.maxHistory = value;
         if (key == L"retentionDays") s.retentionDays = value;
@@ -93,6 +94,11 @@ Settings Database::settings() {
         if (key == L"paused") s.paused = value != 0;
         if (key == L"startup") s.startup = value != 0;
         if (key == L"theme") s.theme = value;
+        if (key == L"hoverPreview") s.hoverPreview = value != 0;
+        if (key == L"imageHistory") s.imageHistory = value != 0;
+        if (key == L"imageMinutes" && std::find(std::begin(ImageMinutes), std::end(ImageMinutes), value) != std::end(ImageMinutes)) s.imageMinutes = value;
+        if (key == L"imageCount") s.imageCount = std::clamp(value, 1, 500);
+        if (key == L"imageMemoryMiB") s.imageMemoryMiB = std::clamp(value, 1, 1024);
     }
     s.maxHistory = std::clamp(s.maxHistory, 1, 100000);
     s.maxBytes = std::clamp(s.maxBytes, 1024, 16 * 1024 * 1024);
@@ -101,10 +107,35 @@ Settings Database::settings() {
     s.theme = std::clamp(s.theme, 0, 2);
     return s;
 }
+// 分隔方式独立于设置表单，保留自定义分隔符中的空格和标点。
+JoinOptions Database::joinOptions() {
+    JoinOptions options;
+    Statement q(db_, "SELECT key,value FROM settings WHERE key IN ('joinMode','joinCustom')");
+    while (q.next()) {
+        if (q.text(0) == L"joinCustom") options.custom = q.text(1);
+        else if (auto mode = q.number(1); mode >= 0 && mode <= static_cast<int>(JoinMode::Custom))
+            options.mode = static_cast<JoinMode>(mode);
+    }
+    return options;
+}
+
+// 成功复制后统一保存模式和自定义文本，不改动任何历史条目。
+void Database::saveJoinOptions(const JoinOptions& options) {
+    Transaction tx(*this);
+    setSetting(L"joinMode", static_cast<int>(options.mode));
+    if (options.mode == JoinMode::Custom) {
+        Statement q(db_, "INSERT INTO settings(key,value) VALUES('joinCustom',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        q.text(1, options.custom); q.next();
+    }
+    tx.commit();
+}
+
 void Database::saveSettings(const Settings& s) {
     Transaction tx(*this);
     auto put = [&](const wchar_t* key, int value) { setSetting(key, value); };
     put(L"maxHistory", s.maxHistory); put(L"retentionDays", s.retentionDays); put(L"maxBytes", s.maxBytes); put(L"clearSeconds", s.clearSeconds); put(L"modifiers", s.modifiers); put(L"key", s.key); put(L"hideOutside", s.hideOutside); put(L"paused", s.paused); put(L"startup", s.startup); put(L"theme", s.theme);
+    put(L"hoverPreview", s.hoverPreview); put(L"imageHistory", s.imageHistory);
+    put(L"imageMinutes", s.imageMinutes); put(L"imageCount", s.imageCount); put(L"imageMemoryMiB", s.imageMemoryMiB);
     tx.commit();
 }
 void Database::setSetting(const std::wstring& key, int value) {
@@ -112,12 +143,12 @@ void Database::setSetting(const std::wstring& key, int value) {
     q.text(1, key); q.text(2, std::to_wstring(value)); q.next();
 }
 
-void Database::capture(const std::wstring& content, const std::wstring& source, const Settings& s) {
+void Database::capture(const std::wstring& content, const std::wstring& source, const Settings& s, Id copiedMs) {
     if (content.empty() || content.size() * sizeof(wchar_t) > static_cast<size_t>(s.maxBytes)) return;
     Transaction tx(*this);
     Statement latest(db_, "SELECT coalesce(max(last_copied_at),0) FROM clipboard_history"); latest.next();
     // 同毫秒内连续复制仍保持操作先后，重复内容也能回到列表顶部。
-    Id copiedAt = std::max(nowMillis(), latest.number(0) + 1);
+    Id copiedAt = std::max(copiedMs ? copiedMs : nowMillis(), latest.number(0) + 1);
     Statement q(db_, "INSERT INTO clipboard_history(content,content_hash,source_app,created_at,last_copied_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(content_hash) DO UPDATE SET last_copied_at=excluded.last_copied_at,source_app=excluded.source_app,copy_count=copy_count+1");
     q.text(1, content); q.ascii(2, sha256(content)); q.text(3, source); q.number(4, now()); q.number(5, copiedAt); q.next();
     prune(s); tx.commit();
@@ -127,10 +158,15 @@ void Database::prune(const Settings& s) {
     Statement q(db_, "DELETE FROM clipboard_history WHERE id IN(SELECT id FROM clipboard_history ORDER BY last_copied_at DESC,id DESC LIMIT -1 OFFSET ?1)"); q.number(1, s.maxHistory); q.next();
 }
 std::vector<Item> Database::history(const std::wstring& query, int offset, int limit) {
-    Statement q(db_, "SELECT id,substr(content,1,240),source_app,last_copied_at FROM clipboard_history WHERE content LIKE ?1 ESCAPE '!' OR source_app LIKE ?1 ESCAPE '!' ORDER BY last_copied_at DESC,id DESC LIMIT ?2 OFFSET ?3");
+    Statement q(db_, "SELECT id,substr(content,1,241),source_app,last_copied_at FROM clipboard_history WHERE content LIKE ?1 ESCAPE '!' OR source_app LIKE ?1 ESCAPE '!' ORDER BY last_copied_at DESC,id DESC LIMIT ?2 OFFSET ?3");
     q.text(1, pattern(query)); q.number(2, limit); q.number(3, offset);
     std::vector<Item> items;
-    while (q.next()) items.push_back({q.number(0), q.text(1), q.text(2), q.number(3) / 1000, false});
+    while (q.next()) {
+        auto title = q.text(1);
+        bool truncated = title.size() > 240;
+        if (truncated) title.resize(title[239] >= 0xd800 && title[239] <= 0xdbff ? 239 : 240);
+        items.push_back({q.number(0), std::move(title), q.text(2), q.number(3), false, false, truncated});
+    }
     return items;
 }
 std::vector<Item> Database::records(const std::wstring& query, Id group, int offset, int limit) {

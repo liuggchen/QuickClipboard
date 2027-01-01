@@ -1,4 +1,4 @@
-#include "qrcode.hpp"
+#include "image_history.hpp"
 #include "database.hpp"
 #include "ReadBarcode.h"
 #include "Barcode.h"
@@ -166,6 +166,18 @@ private:
 };
 }
 
+// 历史监听只接收内嵌图片；文件拖放仍由二维码页主动读取。
+QrImage snapshotImage() {
+    for (UINT format : {RegisterClipboardFormatW(L"PNG"), RegisterClipboardFormatW(L"image/png"), UINT(CF_DIBV5), UINT(CF_DIB), UINT(CF_BITMAP)}) {
+        if (!format || !IsClipboardFormatAvailable(format)) continue;
+        auto handle = GetClipboardData(format);
+        if (!handle) continue;
+        if (format == CF_BITMAP) return copyBitmap(static_cast<HBITMAP>(handle));
+        return {{}, copyGlobal(handle), format == CF_DIBV5 || format == CF_DIB};
+    }
+    return {};
+}
+
 QrImage readQrImage(IDataObject* data) {
     if (!data) throw std::runtime_error("没有可读取的图片。");
     for (auto format : imageFormats()) {
@@ -208,15 +220,14 @@ std::wstring extractQrId(const std::wstring& value) {
     return value.substr(separator + 1);
 }
 
-QrResult recognizeQrImage(const QrImage& image) {
-    bool opaque = false;
-    auto bytes = image.file.empty() ? (image.dib ? dibFile(image.bytes, opaque) : image.bytes) : readImageFile(image.file);
+// 识别和图片历史共用尺寸校验、WIC 解码与透明通道处理。
+static Pixels decodeBuffer(const std::vector<unsigned char>& bytes, bool opaque) {
     if (bytes.empty() || bytes.size() > MaxImageBytes + sizeof(BITMAPFILEHEADER)) throw std::runtime_error("图片数据大小无效。");
     ComPtr<IWICImagingFactory> factory;
     checked(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)), "无法初始化 Windows 图片解码器。");
     ComPtr<IWICStream> stream;
     checked(factory->CreateStream(&stream), "无法创建图片数据流。");
-    checked(stream->InitializeFromMemory(bytes.data(), static_cast<DWORD>(bytes.size())), "无法读取图片数据流。");
+    checked(stream->InitializeFromMemory(const_cast<BYTE*>(bytes.data()), static_cast<DWORD>(bytes.size())), "无法读取图片数据流。");
     ComPtr<IWICBitmapDecoder> decoder;
     checked(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder), "无法读取图片，请使用 PNG、JPEG 或 BMP 等图片文件。");
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -228,11 +239,27 @@ QrResult recognizeQrImage(const QrImage& image) {
     checked(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom), "无法转换图片像素。");
     std::vector<unsigned char> pixels(static_cast<size_t>(width) * height * 4);
     checked(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data()), "图片像素读取失败。");
+    if (opaque) for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
+    return {static_cast<int>(width), static_cast<int>(height), std::move(pixels)};
+}
+
+Pixels decodeImage(const QrImage& source) {
+    if (!source.file.empty()) return decodeBuffer(readImageFile(source.file), false);
+    if (!source.dib) return decodeBuffer(source.bytes, false);
+    bool opaque{};
+    auto bytes = dibFile(source.bytes, opaque);
+    return decodeBuffer(bytes, opaque);
+}
+
+Pixels decodePng(const std::vector<unsigned char>& bytes) { return decodeBuffer(bytes, false); }
+
+QrResult recognizeQrImage(const QrImage& image) {
+    auto [width, height, pixels] = decodeImage(image);
     std::vector<unsigned char> gray(static_cast<size_t>(width) * height);
     // 透明背景按白色合成，避免透明二维码在灰度转换后变成全黑。
     for (size_t i = 0; i < gray.size(); ++i) {
         const auto* pixel = pixels.data() + i * 4;
-        unsigned alpha = opaque ? 255 : pixel[3];
+        unsigned alpha = pixel[3];
         unsigned luminance = (29 * pixel[0] + 150 * pixel[1] + 77 * pixel[2] + 128) >> 8;
         gray[i] = static_cast<unsigned char>((luminance * alpha + 255 * (255 - alpha) + 127) / 255);
     }

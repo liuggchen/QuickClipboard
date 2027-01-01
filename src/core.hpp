@@ -66,8 +66,10 @@ struct Item {
     Id id{};
     std::wstring title;
     std::wstring subtitle;
-    std::int64_t time{};
+    std::int64_t copiedMs{};
     bool pinned{};
+    bool image{};
+    bool truncated{};
 };
 struct Settings {
     int maxHistory = 5000;
@@ -80,7 +82,13 @@ struct Settings {
     bool paused = false;
     bool startup = false;
     int theme = 0;
+    bool hoverPreview = true;
+    bool imageHistory = true;
+    int imageMinutes = 10;
+    int imageCount = 30;
+    int imageMemoryMiB = 128;
 };
+inline constexpr int ImageMinutes[] = {1, 5, 10, 30, 60};
 std::wstring fieldValue(const Field& field);
 Draft makeDraft(const Record& record);
 }

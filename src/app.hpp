@@ -2,7 +2,7 @@
 #include "database.hpp"
 #include "hotkey.hpp"
 #include "ui.hpp"
-#include "qrcode.hpp"
+#include "image_history.hpp"
 #include <commctrl.h>
 #include <memory>
 #include <map>
@@ -79,6 +79,42 @@ private:
     std::wstring qrText_;
     QrCode qrCode_;
     Settings settings_;
+    static constexpr UINT CopyTimer = 5, PreviewTimer = 11, ImageTimer = 12;
+    std::unique_ptr<ImageWorker> imageWorker_;
+    ImageHistory images_;
+    std::shared_ptr<ImageTransfer> pendingImage_;
+    Id pendingImageId_{}, pressedHistory_{}, lastCaptureMs_{};
+    DWORD imageClipboardSequence_{};
+    unsigned imageGeneration_{}, imageCopyRevision_{};
+    bool searchPending_{};
+    static constexpr int JoinStyle = 117, JoinCopy = 118, JoinCancel = 119, JoinCustom = 120;
+    static constexpr int TextMenuBase = 20;
+    HWND joinStyle_{}, joinCopy_{}, joinCancel_{}, joinCustom_{};
+    struct TextChoice {
+        Id id;
+        std::shared_ptr<std::wstring> value;
+    };
+    std::vector<TextWrapping> historyLayouts_;
+    std::vector<TextChoice> choices_;
+    JoinOptions lastJoin_;
+    JoinMode joinMode_ = JoinMode::Lines;
+    bool pressedWithCtrl_{};
+    unsigned textRevision_{};
+    std::function<void()> afterTextCopy_;
+    struct Preview {
+        HWND window{}, edit{};
+        HFONT font{};
+        Id id{};
+        ULONGLONG start{}, left{};
+        bool requested{}, dragging{}, menu{};
+        RECT copyButton{};
+        std::wstring value;
+        Pixels pixels;
+        double zoom{};
+        POINT offset{}, dragStart{};
+    } preview_;
+    unsigned previewRevision_{};
+    POINT previewClosedAt_{LONG_MIN, LONG_MIN};
     std::vector<Item> items_;
     std::vector<Group> groups_;
     std::vector<Hit> hits_;
@@ -118,6 +154,42 @@ private:
     LRESULT message(UINT, WPARAM, LPARAM);
     LRESULT listMessage(UINT, WPARAM, LPARAM);
     void initialize();
+    bool historyPage() const { return tab_ == 0 && !draft_ && !settingsMode_ && !groupsMode_ && !appendMode_; }
+    bool multiSelecting() const { return !choices_.empty(); }
+    void toggleChoice(int index);
+    void endSelection();
+    void chooseSeparator();
+    void updateJoinButton();
+    int measureHistory(int width);
+    void paintHistoryText(HDC dc, size_t index, RECT row, const std::wstring& meta, size_t order);
+    void drawChoice(HDC dc, RECT& info, size_t order);
+    void mergeSelection();
+    void copyHistoryText(Id id, bool paste);
+    void processHistory(Id id, TextAction action);
+    void cancelTextWork();
+    void captureImage(QrImage, std::wstring source, Id copiedMs, ULONGLONG tick);
+    void updateImages();
+    void expireImages();
+    void scheduleImages();
+    std::shared_ptr<const HistoryImage> liveImage(Id id) const;
+    void copyImage(Id id, bool paste);
+    void imageMenu(Id id, POINT point);
+    void paintHistoryImage(HDC dc, const Item& item, int top, int width, const std::wstring& meta);
+    void drawPixels(HDC dc, const Pixels& image, RECT rect);
+    std::filesystem::path choosePngPath(const std::wstring& name, const wchar_t* title);
+    static LRESULT CALLBACK previewProc(HWND window, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT previewMessage(HWND window, UINT msg, WPARAM wp, LPARAM lp);
+    void hoverHistory(int index);
+    void previewTick();
+    void closePreview();
+    void showPreview(RECT anchor);
+    void paintPreview(HDC dc);
+    void zoomPreview(POINT point, int delta);
+    void clampPreviewOffset(RECT area);
+    bool previewInput(MSG& msg);
+    bool copySelection();
+    bool canPreview(int index) const;
+    void cancelImageCopy();
     bool qrPage() const { return tab_ == 2 && !settingsMode_ && !groupsMode_ && !draft_ && !appendMode_; }
     bool qrRecognitionPage() const { return qrPage() && !qrGenerateMode_; }
     HWND qrFocus() const { return qrPage() ? (qrGenerateMode_ ? qrInput_ : list_) : search_; }
@@ -195,7 +267,7 @@ private:
     void paint(HDC dc);
     void paintList(HDC dc);
     void text(HDC dc, std::wstring_view, RECT, HFONT, COLORREF, UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    void card(HDC dc, RECT, bool active);
+    void card(HDC dc, RECT, bool active, bool checked = false);
     // 按当前标签和查询异步读取一页结果，丢弃过期查询的返回值。
     void refresh(bool append = false, bool keepExpanded = false);
     void refreshGroups();
@@ -212,7 +284,7 @@ private:
     void pasteTarget();
     void finishPaste();
     // 写入选中内容；敏感值同时设置系统历史排除和定时清理。
-    void copy(std::wstring value, bool sensitive, bool paste);
+    void copy(std::wstring value, bool sensitive, bool paste, std::function<void()> afterCopy = {});
     void finishCopy();
     // 读取剪贴板事件中的受限长度文本，跳过自身写入和排除格式。
     void capture();
@@ -234,7 +306,7 @@ private:
     void navigate(int delta);
     void ensureVisible(int index);
     void setScroll(int position);
-    int itemHeight(const Item&) const;
+    int recordHeight(const Item&) const;
     int fieldHeight(const Field&) const;
     // 分发卡片内查看、编辑、复制和粘贴操作。
     void action(int action, int index);
